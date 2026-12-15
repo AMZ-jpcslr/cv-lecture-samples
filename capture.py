@@ -1847,6 +1847,17 @@ def main():
     cap, is_file = open_source(args.source)
 
     ret, img = cap.read()
+    if not ret and is_file:
+        if not os.path.isfile(args.source):
+            print("動画ファイルが見つかりません: %s" % args.source)
+            print("  - いまのフォルダ: %s" % os.getcwd())
+            print("  - ファイルの名前と場所を確かめてください。")
+            print("    python capture.py （最後に空白）まで打ってから、動画ファイルをこのウィンドウにドラッグ＆ドロップすると入力できます")
+        else:
+            print("動画ファイルを開けませんでした: %s" % args.source)
+            print("  - 場所に日本語などが含まれていると開けないことがあります。")
+            print("    動画を cv-lecture-samples フォルダに移し、そのフォルダで python capture.py ファイル名 で試してください")
+        sys.exit(1)
     if not ret:
         print("カメラ（または動画）から画像を取得できませんでした。")
         print("  - カメラ番号を変えて試してください（例: python capture.py 1）")
