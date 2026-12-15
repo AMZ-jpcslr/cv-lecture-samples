@@ -60,6 +60,11 @@ class State:
 
         # 前フレーム（オプティカルフロー用）
         self.prvs = None
+        self.flow_pair = None     # 密なオプティカルフローを求める (直前, 今) の画像（一時停止中は変えない）
+        self.full_img = None      # 縮小する前の今の画像（f の arrows 表示で使う）
+        self.prev_full_img = None # 縮小する前の直前の画像
+        self.paused = False       # スペースで一時停止中（スペースを押すたびに 1 コマ進む。Enter で再開）
+        self.frozen = False       # このフレームは新しい画像を取り込んでいない（一時停止中で、コマ送りでもない）
 
         # HSV 表示用
         self.hsv = np.zeros((h, w, 3), np.uint8)
@@ -371,24 +376,64 @@ def proc_sift(img, st):
     return cv2.drawKeypoints(gray, kp, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
 
 
-def proc_denseflow(img, st):
-    # Farneback 法による密なオプティカルフロー
-    nxt = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    if st.prvs is None or st.prvs.shape != nxt.shape:
-        st.prvs = nxt
-    flow = cv2.calcOpticalFlowFarneback(st.prvs, nxt, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+# 「arrows」表示は denseflow.py と同じにする: 縮小していない元の解像度の画像でフローを求め、
+# 5 画素おきに、動きの 2 倍の長さの線分を太さ 1 で描く
+DENSEFLOW_STEP = 5          # 矢印を描く間隔 [画素]
+DENSEFLOW_GAIN = 2          # 線分の長さ = 動き [画素] × この倍率
+DENSEFLOW_MIN = 10          # 色を付ける動きの大きさ（最大を 255 としたとき）
+
+
+def farneback(prev_gray, gray):
+    return cv2.calcOpticalFlowFarneback(prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+
+
+def flow_colors(flow, hsv):
+    """向きを色相、大きさを明度にした HSV 画像（hsv の 0 と 2 番目のチャンネルを書き換える）"""
     mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-    # 向きを色相、大きさを明度で表示
-    st.hsv[..., 0] = ang * 180 / np.pi / 2
-    st.hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
-    rgb = cv2.cvtColor(st.hsv, cv2.COLOR_HSV2BGR)
+    hsv[..., 0] = ang * 180 / np.pi / 2              # 向き → 色相
+    hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)   # 大きさ → 明度
+    return hsv
+
+
+def proc_denseflow(img, st):
+    # Farneback 法による密なオプティカルフロー（画素ごとの動きのベクトル）
+    # ←/→ で表示を切り替える
+    #   overlay: 向きを色相、大きさを明度にした図を画像に重ね、白い線分で動きを描く
+    #   arrows : denseflow.py と同じ表示。元の解像度の灰色の画像の上に、細かい間隔で動きの線分を描く
+    #            （色は動きの向き。動きの小さいところは黒）
+    nxt = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if not st.frozen or st.flow_pair is None:   # 直前と今の画像の組（一時停止中は組を変えない）
+        if st.prvs is None or st.prvs.shape != nxt.shape:
+            st.prvs = nxt
+        st.flow_pair = (st.prvs, nxt)
+        st.prvs = nxt
+    if param(st, "denseflow") == "arrows" and st.full_img is not None:
+        # 直前の画像と今の画像（どちらも元の解像度）から求める。一時停止中は同じ 2 枚から同じフローになる
+        cur = cv2.cvtColor(st.full_img, cv2.COLOR_BGR2GRAY)
+        prev = cv2.cvtColor(st.prev_full_img, cv2.COLOR_BGR2GRAY) if st.prev_full_img is not None else cur
+        flow = farneback(prev, cur)
+        hsv = flow_colors(flow, np.full(st.full_img.shape, 255, np.uint8))
+        hsv[..., 2] = np.where(hsv[..., 2] > DENSEFLOW_MIN, 255, 0)     # 動いているところだけ色を付ける
+        colors = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        result = cv2.cvtColor(prev, cv2.COLOR_GRAY2BGR)
+        H, W = cur.shape
+        # すべての格子点に点と線分を描く（動きの小さいところは黒。denseflow.py と同じく上の行から順に描くので、
+        # 後から描いた黒い点・線分が、前に描いた線分の一部を隠す）
+        for i in range(0, H, DENSEFLOW_STEP):
+            for j in range(0, W, DENSEFLOW_STEP):
+                fx, fy = flow[i, j]
+                col = tuple(int(c) for c in colors[i, j])
+                cv2.circle(result, (j, i), 1, col)
+                cv2.line(result, (j, i), (j + DENSEFLOW_GAIN * int(fx), i + DENSEFLOW_GAIN * int(fy)), col, 1)
+        return result
+    flow = farneback(*st.flow_pair)
+    rgb = cv2.cvtColor(flow_colors(flow, st.hsv), cv2.COLOR_HSV2BGR)
     result = cv2.addWeighted(img, 0.5, rgb, 0.5, 0)
     # 間引いた位置に矢印（線分）を描く
     for i in range(0, result.shape[0], 15):
         for j in range(0, result.shape[1], 15):
             fx, fy = flow[i, j]
             cv2.line(result, (j, i), (int(j + fx * 3), int(i + fy * 3)), (255, 255, 255), 1)
-    st.prvs = nxt
     return result
 
 
@@ -634,6 +679,7 @@ PARAMS = {
     "houghcircle": ("votes", [20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 300, 400, 600, 800, 1200, 1600,
                               2400, 3200, 4800, 6400, 9600, 12800, 19200], 100),
     "pedestrian":  ("SVM threshold", [-0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5], 0.0),
+    "denseflow":   ("view", ["overlay", "arrows"], "overlay"),
 }
 
 
@@ -1307,13 +1353,14 @@ def print_help():
         print("  %s : %s" % (k, desc))
     print("  ↑ / + : ぼかしを強く        ↓ / - : ぼかしを弱く")
     print("【その他】")
-    print("  ← / , → / . : 今の処理のパラメータを変える（v Q Z ; H O P）")
+    print("  ← / , → / . : 今の処理のパラメータを変える（v Q Z ; H O P f）")
     print("                b ではしきい値を下げる・上げる（押すと手動になり値が固定される）")
     print("  ESC   : ぼかしと今の処理のパラメータを元に戻す（b はしきい値を自動（大津）に）")
     print("  i     : ヒストグラム表示の ON/OFF（g b e E）")
     print("  w     : Hough 変換の投票の広がりを切り替え（H O。1 セル → σ=1 → 2 → 4 セルのぼかし投票）")
     print("  p     : 顔検出中に横顔検出の ON/OFF")
     print("  k     : 骨格推定中に平滑化の ON/OFF")
+    print("  SPACE : 一時停止。止めている間は SPACE で 1 コマ進む（Enter で再開。止めている間も表示は切り替えられる）")
     print("  n     : NDI 送信の ON/OFF（ndi-python が必要・任意）")
     print("  R     : 演習記録をすぐ保存（自動でも保存）")
     print("  ?     : ヘルプ表示の ON/OFF（ウィンドウ）")
@@ -1407,6 +1454,10 @@ class TextDrawer:
                         color, 2 if bold else 1, cv2.LINE_AA)
 
 
+# ヘルプの処理の行に ←→ の印を付けない処理（説明を別の場所に書くもの）
+HELP_NO_MARK = ("denseflow",)
+
+
 def help_columns(st, ja):
     """ヘルプの内容を (キー, 説明, 色) のリストの列（3 列）として返す"""
     def desc_of(name, desc):
@@ -1426,11 +1477,25 @@ def help_columns(st, ja):
                 color = COLOR_CURRENT
             elif st.tried is not None and "proc:" + name not in st.tried:
                 color = COLOR_UNTRIED
+            if name in HELP_NO_MARK:    # ←→ の説明は左の列の下に書く（help_columns の最後を参照）
+                mark = ""
             rows.append((k, desc_of(name, desc) + mark, color))
         return rows
 
     blank = [("", "", COLOR_ITEM)]
     col1 = group(0) + blank + group(1)
+    # f の表示の切り替えと一時停止。中央の列に書くと列が長く・広くなり、ヘルプ全体の文字が
+    # 小さくなるので、行に余裕のある左の列の下に書く
+    flow_color = COLOR_ITEM
+    if st.proc == "denseflow":
+        flow_color = COLOR_CURRENT
+    elif st.tried is not None and "proc:denseflow" not in st.tried:
+        flow_color = COLOR_UNTRIED
+    prog = st.progress.get("param:denseflow") if st.tried is not None else None
+    count = " %d/%d" % (min(prog[0], prog[1]), prog[1]) if prog else ""
+    col1 += blank + [("", ("f の実行中に ←→: 表示の切り替え" if ja else "during f: <-> change view") + count, flow_color),
+                     ("", "SPACE: 一時停止・コマ送り  Enter: 再開" if ja else "SPACE: pause / step  Enter: resume",
+                      COLOR_ITEM)]
     col2 = group(2) + blank + group(3) + blank + group(4) + blank + group(5)
 
     col3 = [("", "前処理（ぼかし）" if ja else "Pre-filter (blur)", COLOR_HEAD)]
@@ -1817,23 +1882,42 @@ def main():
     coverage = recorder.coverage() if recorder else {}
     t_tried = time.perf_counter()
 
+    frozen_img = None        # 一時停止したときに使い続ける画像
+    step = False             # 一時停止中にスペースが押された（次のフレームで 1 コマ進む）
+    # 動画ファイルは、ファイルに書かれた fps の速さで再生する（カメラは待たずに最速で回す）
+    file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
+    frame_interval = 1.0 / file_fps if 1.0 <= file_fps <= 240.0 else 0.0   # fps が分からなければ待たない
+    next_frame_t = None      # 次の画像を読んでよい時刻
     t_prev = time.perf_counter()
     while True:
         t_now = time.perf_counter()
         duration = max(t_now - t_prev, 1e-6)
         t_prev = t_now
 
-        # 画像の取り込み
-        ret, img = cap.read()
-        if not ret:
-            if is_file:      # 動画ファイルは先頭に戻して繰り返す
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                continue
-            print("image not captured. stop.")
-            break
-
-        # 処理速度のため縮小
-        img = cv2.resize(img, proc_size)
+        # 画像の取り込み（一時停止中は前の画像をそのまま使う。コマ送りのときだけ 1 枚読む）
+        st.frozen = st.paused and frozen_img is not None and not step
+        step = False
+        if st.frozen:
+            img = frozen_img
+            time.sleep(0.02)     # 同じ画像なので、処理を回しすぎない
+        else:
+            if frame_interval:   # 動画ファイル: 前の画像から 1/fps 秒たつまで待つ
+                now = time.perf_counter()
+                if next_frame_t is not None and now < next_frame_t:
+                    time.sleep(next_frame_t - now)
+                    now = next_frame_t
+                next_frame_t = now + frame_interval     # 遅れたときは取り戻そうとせず、そこから数え直す
+            ret, img = cap.read()
+            if not ret:
+                if is_file:      # 動画ファイルは先頭に戻して繰り返す
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                print("image not captured. stop.")
+                break
+            st.prev_full_img, st.full_img = st.full_img, img    # 縮小前の画像（f の arrows 表示用）
+            # 処理速度のため縮小
+            img = cv2.resize(img, proc_size)
+            frozen_img = img
 
         # キー入力（演習記録をとっているときは、どの処理の実行中に押したかを記録）
         key = read_key()
@@ -1890,6 +1974,15 @@ def main():
         elif key == 'p' and st.proc == "facedetect":
             st.profile_face = not st.profile_face
             print("profile face mode" if st.profile_face else "frontal face mode")
+        elif key == ' ':             # 一時停止。止めている間はスペースで 1 コマ進む
+            if st.paused:
+                step = True
+            else:
+                st.paused = True
+                print("pause（SPACE: コマ送り、Enter: 再開）")
+        elif key in ('\r', '\n') and st.paused:   # Enter: 再開
+            st.paused = False
+            print("resume")
         elif key == 'R' and recorder is not None:
             save_receipt(recorder)
         elif key == 'n':
@@ -1906,7 +1999,7 @@ def main():
         result = PROC_FUNCS[st.proc](img, st)
         if recorder is not None:
             recorder.record(st.proc, raw, st, param(st, st.proc) if st.proc in PARAMS else None,
-                            items=record_items(st), paused=show_help)   # ヘルプ中は数えない
+                            items=record_items(st), paused=show_help or st.paused)   # ヘルプ中・一時停止中は数えない
             if t_now - t_tried >= 1.0:          # 網羅の状況は 1 秒ごとに計算し直す
                 t_tried = t_now
                 st.tried, st.progress = recorder.tried(), recorder.progress()
@@ -1926,6 +2019,8 @@ def main():
         status = "FPS:%.1f  proc:%s  blur:%s" % (1.0 / duration, st.proc, st.blur_proc)
         if st.proc in PARAMS:
             status += "  %s:%s" % (PARAMS[st.proc][0], param(st, st.proc))
+        if st.paused:
+            status += "  PAUSED"
         drawer.put(view, status, (px * 0.5, px * 1.3), (0, 255, 0), px, bold=True)
         if not show_help:
             drawer.put(view, "?: ヘルプ" if drawer.japanese else "?: help",
